@@ -88,12 +88,24 @@ def validate_settings(s, data):
     if not isinstance(s['departure_hour'],(int,float)) or not 0 <= s['departure_hour'] < 24: raise ValueError('departure_hour must be between 0 and 24')
     if not math.isfinite(data['capacity']) or data['capacity'] <= 0: raise ValueError('capacity must be positive')
     if max(data['demand']) > data['capacity']: raise ValueError('A store demand exceeds a truck capacity; deliveries cannot be split')
-    if sum(data['demand']) > data['capacity'] * s['trucks'] + 1e-9: raise ValueError('Total demand exceeds available fleet capacity')
+    if sum(data['demand']) > data['capacity'] * s['trucks'] * (s.get('max_trips', 1) if s.get('run_type') == 'small' else 1) + 1e-9: raise ValueError('Total demand exceeds available fleet capacity')
     if s['use_every_truck'] and s['trucks'] > len(data['labels'])-1: raise ValueError('Cannot use more trucks than stores')
 
 def subset(data, count):
-    n = min(count + 1, len(data['labels']))
-    return {**data, 'labels': data['labels'][:n], 'distance': [r[:n] for r in data['distance'][:n]], 'demand': data['demand'][:n], 'windows': data['windows'][:n]}
+    return subset_stores(data, data['labels'][1:count+1])
+
+def subset_stores(data, selected):
+    """Keep depot and exactly the chosen store labels, consistently across inputs."""
+    if not selected or len(set(selected)) != len(selected):
+        raise ValueError('Select at least one store, without duplicates.')
+    lookup = {label: i for i, label in enumerate(data['labels'])}
+    if any(label not in lookup or lookup[label] == 0 for label in selected):
+        raise ValueError('Selection contains an unknown store or depot.')
+    ids = [0] + [lookup[label] for label in selected]
+    return {**data, 'labels': [data['labels'][i] for i in ids],
+            'distance': [[data['distance'][i][j] for j in ids] for i in ids],
+            'demand': [data['demand'][i] for i in ids],
+            'windows': [data['windows'][i] for i in ids]}
 
 def seconds_matrix(data,s):
     # Round each arc up so integer conversion never understates the shift time.
@@ -183,19 +195,21 @@ def solve(data, s):
 
 def write_results(data,s,result,folder):
     folder=Path(folder); folder.mkdir(parents=True, exist_ok=True)
-    with (folder/'run_settings.json').open('w',encoding='utf-8') as f: json.dump({'settings':s, 'solver_status_code':result['status'], 'runtime_seconds':result['runtime_seconds'], 'excluded_zero_demand_stores':data['excluded']},f,indent=2)
+    with (folder/'run_settings.json').open('w',encoding='utf-8') as f: json.dump({'settings':s, 'solver_status_code':result['status'], 'runtime_seconds':result['runtime_seconds'], 'excluded_zero_demand_stores':data['excluded'], 'included_stores':data['labels'][1:], 'found':result['found'], 'solution_status':result.get('solution_status'), 'optimality_gap':result.get('optimality_gap')},f,indent=2)
     if not result['found']:
         for old in ('routes.csv','stops.csv'):
             (folder/old).unlink(missing_ok=True)
         return
+    details = result.get('trip_details') or [{'truck': i, 'trip': 1, 'start_seconds': math.ceil(s['departure_hour']*3600), 'loading_seconds': 0} for i in range(1,len(result['routes'])+1)]
     with (folder/'routes.csv').open('w',newline='',encoding='utf-8-sig') as f:
-        writer=csv.writer(f); writer.writerow(['Truck','Route','Distance (km)','Travel time (hours)','Elapsed time including waiting and service (hours)','Load (kg)'])
-        for t,r in enumerate(result['routes'],1):
-            m=route_metrics(data,s,r); writer.writerow([t,' -> '.join(data['labels'][i] for i in r),round(m['km'],2),round(m['travel_hours'],3),round(m['elapsed_hours'],3),round(m['load_kg'],2)])
+        writer=csv.writer(f); writer.writerow(['Truck','Trip','Route','Distance (km)','Travel time (hours)','Elapsed including loading, waiting and service (hours)','Load (kg)'])
+        for r,d in zip(result['routes'],details):
+            m=route_metrics(data,s,r); writer.writerow([d['truck'],d['trip'],' -> '.join(data['labels'][i] for i in r),round(m['km'],2),round(m['travel_hours'],3),round(m['elapsed_hours']+d['loading_seconds']/3600,3),round(m['load_kg'],2)])
     with (folder/'stops.csv').open('w',newline='',encoding='utf-8-sig') as f:
-        writer=csv.writer(f); writer.writerow(['Truck','Stop order','Location','Demand (kg)','Estimated service start (hour from midnight)'])
-        for t,r in enumerate(result['routes'],1):
-            for order,(node,clock) in enumerate(route_metrics(data,s,r)['stops'],1): writer.writerow([t,order,data['labels'][node],data['demand'][node],round(clock/3600,3)])
+        writer=csv.writer(f); writer.writerow(['Truck','Trip','Stop order','Location','Demand (kg)','Estimated service start (hour from midnight)'])
+        for r,d in zip(result['routes'],details):
+            offset=d['start_seconds']+d['loading_seconds']-math.ceil(s['departure_hour']*3600)
+            for order,(node,clock) in enumerate(route_metrics(data,s,r)['stops'],1): writer.writerow([d['truck'],d['trip'],order,data['labels'][node],data['demand'][node],round((clock+offset)/3600,3)])
 
 def main():
     import argparse
